@@ -1,0 +1,3 @@
+[submodule "games/oblivion-remastered/upstream"]
+	path = games/oblivion-remastered/upstream
+	url = https://github.com/LTSharpe/OblivionRemasteredPerformanceFix.git
