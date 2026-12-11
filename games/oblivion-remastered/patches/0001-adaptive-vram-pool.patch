@@ -1,0 +1,149 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -736,7 +736,8 @@
+                                        // just used in UE's residency manager (start-up install, then live). 0 until the release
+     int gpuPoolSpareQuietMs = 0;       // not in the shipped ini: GpuPoolSpareAhead makes a spare only once no video-memory pool was
+                                        // made or taken for this many ms (0 = at once; 0..2000; live; review S3, for the A/B)
+-    int gpuPoolKeepIniMB = 0;          // GpuPoolKeepMB as written in the ini (before the 0..4096 clamp; for the start-up log line)
++    bool adaptiveGpuPool = false;     // Game Optimizer: experimental tiered budget, opt-in
++    int gpuPoolKeepIniMB = 0;          // GpuPoolKeepMB as written in the ini (before the 0..4096 clamp; for the start-up log line)
+     int gpuPoolKeepMB = 384;             // GpuPoolKeepMB: memory/gpu_pool_keep.cpp, empty D3D12 texture/buffer pools kept up to this
+                                        // many MB instead of destroyed 20 frames after going empty (start-up install when > 0, then
+                                        // live; 0 later = given back one per allocator per frame). 0 until the release
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -378,7 +378,8 @@
+     c.allocatorTrimWindowSeconds = get(L"Fixes", L"AllocatorTrimWindowSeconds", c.allocatorTrimWindowSeconds);
+     c.immediateAllocatorLists = get(L"Fixes", L"ImmediateAllocatorLists", c.immediateAllocatorLists);
+     c.allocatorTrimHeadroomMB = get(L"Fixes", L"AllocatorTrimHeadroomMB", c.allocatorTrimHeadroomMB);
+-    c.gpuPoolKeepMB = get(L"Fixes", L"GpuPoolKeepMB", c.gpuPoolKeepMB);
++    c.adaptiveGpuPool = get(L"Fixes", L"AdaptiveGpuPool", c.adaptiveGpuPool ? 1 : 0) != 0;
++    c.gpuPoolKeepMB = get(L"Fixes", L"GpuPoolKeepMB", c.gpuPoolKeepMB);
+     c.gpuPoolKeepIniMB = c.gpuPoolKeepMB;
+     if (c.gpuPoolKeepMB < 0) c.gpuPoolKeepMB = 0;
+     if (c.gpuPoolKeepMB > 4096) c.gpuPoolKeepMB = 4096;
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -3,7 +3,8 @@
+ //    initialised from DllMain before the game's code runs;
+ //  - as an OBSE64 plugin (OBSE\Plugins\OblivionPerfFix.dll), initialised from OBSEPlugin_Load.
+ // If both are installed, only the first one to load applies the fixes.
+-#include "common.h"
++#include "common.h"
++#include "../memory/adaptive_pool_budget.h"
+ 
+ #include <atomic>
+ #include <cwchar>
+@@ -136,9 +137,11 @@
+     return 2 * mb;
+ }
+ 
+-DWORD WINAPI MonitorThread(LPVOID)
+-{
+-    for (unsigned seconds = 1;; ++seconds) {
++DWORD WINAPI MonitorThread(LPVOID)
++{
++    AdaptivePoolBudget adaptivePool;
++    bool adaptiveWasOn = false;
++    for (unsigned seconds = 1;; ++seconds) {
+         Sleep(1000);
+         const Config cfg = LoadConfig(g_iniPath.c_str());
+         SetHangReportSeconds(cfg.hangReportSeconds);  // HangReportSeconds: live
+@@ -398,8 +401,20 @@
+         if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity && !relief.shared);
+         SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
+         if (g_poolKeepHooked) {  // GpuPoolKeepMB: live; MemoryRelief / VRAM tight = give back
+-            const int keepNow = GpuPoolKeepBudgetNow(cfg.gpuPoolKeepMB, relief.upload);
+-            SetGpuPoolKeep(keepNow);
++            if (cfg.adaptiveGpuPool != adaptiveWasOn) {
++                adaptivePool.Reset();
++                adaptiveWasOn = cfg.adaptiveGpuPool;
++                Log("[adaptivepool] experimental low-VRAM policy %s", adaptiveWasOn ? "on" : "off");
++            }
++            int keepNow;
++            if (cfg.adaptiveGpuPool) {
++                uint64_t usage = 0, budget = 0;
++                if (!LatestGameVram(&usage, &budget)) budget = 0;
++                keepNow = adaptivePool.Step(cfg.gpuPoolKeepMB, relief.upload, usage, budget);
++            } else {
++                keepNow = GpuPoolKeepBudgetNow(cfg.gpuPoolKeepMB, relief.upload);
++            }
++            SetGpuPoolKeep(keepNow);
+             if (g_poolSpareHooked) SetGpuPoolSpare(cfg.gpuPoolSpareAhead, keepNow, cfg.gpuPoolSpareQuietMs);  // live, inside the keep's budget
+         }
+         if (g_allocTrimHooked) {
+@@ -910,7 +925,7 @@
+         Log("[poolkeep] GpuPoolKeepMB=%d in OblivionPerfFix.ini is outside 0..4096: using %d", cfg.gpuPoolKeepIniMB, cfg.gpuPoolKeepMB);
+     if (cfg.gpuPoolKeepMB > 0) {
+         g_poolKeepHooked = OPF_INSTALL("GpuPoolKeepMB", InstallGpuPoolKeep(beforeGameCode));
+-        if (g_poolKeepHooked) SetGpuPoolKeep(cfg.gpuPoolKeepMB);
++        if (g_poolKeepHooked) SetGpuPoolKeep(cfg.adaptiveGpuPool ? 0 : cfg.gpuPoolKeepMB);
+     } else Log("[poolkeep] GpuPoolKeepMB=0 in OblivionPerfFix.ini (takes a restart to switch on)");
+     // ResidencyFreshNew (s089fix): BeginTrackingObject replaced before the D3D12 device exists (start-up only, then live).
+     OPF_INSTALL("ResidencyFreshNew", InstallResidencyFresh(beforeGameCode, cfg.residencyFreshNew));
+@@ -917,7 +932,7 @@
+     // GpuPoolSpareAhead: CreateNewPool's vtable slot, only if on at start-up and GpuPoolKeepMB is installed (its budget); then live.
+     if (cfg.gpuPoolSpareAhead && g_poolKeepHooked) {
+         g_poolSpareHooked = OPF_INSTALL("GpuPoolSpareAhead", InstallGpuPoolSpare(beforeGameCode));
+-        if (g_poolSpareHooked) SetGpuPoolSpare(true, cfg.gpuPoolKeepMB, cfg.gpuPoolSpareQuietMs);
++        if (g_poolSpareHooked) SetGpuPoolSpare(true, cfg.adaptiveGpuPool ? 0 : cfg.gpuPoolKeepMB, cfg.gpuPoolSpareQuietMs);
+     } else if (cfg.gpuPoolSpareAhead) Log("[poolspare] GpuPoolSpareAhead needs GpuPoolKeepMB (its budget): not installed");
+     else Log("[poolspare] GpuPoolSpareAhead=0 in OblivionPerfFix.ini (takes a restart to switch on)");
+     // LoadPeakDrain / UploadPageScreenRelease: the fast allocator's page release in RHIEndFrame, only if on at start-up (then live)
+diff --git a/src/OblivionPerfFix/src/memory/adaptive_pool_budget.h b/src/OblivionPerfFix/src/memory/adaptive_pool_budget.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/memory/adaptive_pool_budget.h
+@@ -0,0 +1,49 @@
++#pragma once
++#include <cstdint>
++
++namespace opf {
++// Experimental low-VRAM policy. Called only by the existing monitor thread.
++class AdaptivePoolBudget {
++public:
++    static constexpr std::uint64_t MiB = 1ull << 20;
++    static constexpr int ReserveMiB = 256;
++    static constexpr int RecoveryMiB = 128;
++    static constexpr int StepMiB = 128;
++    static constexpr int RecoverySamples = 5;
++    static constexpr int MaxMiB = 384;
++
++    void Reset() noexcept { current_ = 0; good_ = 0; cap_ = 0; }
++    int Step(int configured, bool relief, std::uint64_t usage,
++             std::uint64_t budget) noexcept {
++        const int cap = configured < 0 ? 0 : configured > MaxMiB ? MaxMiB : configured;
++        if (cap != cap_) { Reset(); cap_ = cap; }
++        if (relief || !budget || usage >= budget || !cap) {
++            current_ = 0;
++            good_ = 0;
++            return 0;
++        }
++        const auto freeMiB = (budget - usage) / MiB;
++        // Pick the highest supported tier that fits, reserving room for bursts.
++        int allowed = cap;
++        while (allowed > 0 && freeMiB < static_cast<std::uint64_t>(ReserveMiB + allowed))
++            allowed = ((allowed - 1) / StepMiB) * StepMiB;
++        if (allowed < current_) {
++            current_ = allowed;
++            good_ = 0;
++        } else {
++            const int next = current_ + StepMiB < cap ? current_ + StepMiB : cap;
++            if (next > current_ && allowed >= next &&
++                freeMiB >= static_cast<std::uint64_t>(ReserveMiB + next + RecoveryMiB)) {
++                if (++good_ >= RecoverySamples) { current_ = next; good_ = 0; }
++            } else {
++                good_ = 0;
++            }
++        }
++        return current_;
++    }
++private:
++    int current_ = 0;
++    int good_ = 0;
++    int cap_ = 0;
++};
++} // namespace opf
