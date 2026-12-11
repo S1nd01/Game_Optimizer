@@ -1,0 +1,167 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -184,7 +184,8 @@
+     int lumenGroupsPrior = 2600000;     // LumenGroupsPrior (entries of 80 B; 0 = off): PrimitiveGroups grows straight to it from 1/32 of it (live)
+     bool uploadMemoryKeep = true;      // UploadMemoryKeep: keep empty D3D12 upload pools/pages between streaming bursts
+     int uploadMemoryKeepFrames = 0;    // not in the shipped ini: frames empty upload pools are kept; 0 = the whole session (game: 20)
+-    int uploadPagesToKeep = 24;        // not in the shipped ini: fast-allocator pages kept (4 MB each; game: 5)
++    bool adaptiveUploadMemory = false; // Game Optimizer: opt-in fast-allocator page ceiling
++    int uploadPagesToKeep = 24;        // not in the shipped ini: fast-allocator pages kept (4 MB each; game: 5)
+     int uploadReleaseRampFrames = 900; // not in the shipped ini: UploadMemoryKeep switched off: kept pools handed back over this many frames (0 = at once)
+     bool physicsTreeTimeSlicing = true; // PhysicsTreeTimeSlicing: Chaos rebuilds its trees time-sliced also after big streaming updates
+     int physicsSliceIterations = 40000; // not in the shipped ini: PhysicsTreeTimeSlicing's rebuild slice, elements per frame (game: 4000)
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -76,7 +76,8 @@
+     if (c.lumenGroupsPrior > 16 * 1024 * 1024) c.lumenGroupsPrior = 16 * 1024 * 1024;  // the grow policy's sanity cap
+     c.uploadMemoryKeep = get(L"Fixes", L"UploadMemoryKeep", c.uploadMemoryKeep) != 0;
+     c.uploadMemoryKeepFrames = get(L"Fixes", L"UploadMemoryKeepFrames", c.uploadMemoryKeepFrames);
+-    c.uploadPagesToKeep = get(L"Fixes", L"UploadPagesToKeep", c.uploadPagesToKeep);
++    c.adaptiveUploadMemory = get(L"Fixes", L"AdaptiveUploadMemory", c.adaptiveUploadMemory ? 1 : 0) != 0;
++    c.uploadPagesToKeep = get(L"Fixes", L"UploadPagesToKeep", c.uploadPagesToKeep);
+     c.uploadReleaseRampFrames = get(L"Fixes", L"UploadReleaseRampFrames", c.uploadReleaseRampFrames);
+     c.physicsTreeTimeSlicing = get(L"Fixes", L"PhysicsTreeTimeSlicing", c.physicsTreeTimeSlicing) != 0;
+     c.physicsSliceIterations = get(L"Fixes", L"PhysicsSliceIterations", c.physicsSliceIterations);
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -4,7 +4,8 @@
+ //  - as an OBSE64 plugin (OBSE\Plugins\OblivionPerfFix.dll), initialised from OBSEPlugin_Load.
+ // If both are installed, only the first one to load applies the fixes.
+ #include "common.h"
+-#include "../memory/adaptive_pool_budget.h"
++#include "../memory/adaptive_pool_budget.h"
++#include "../memory/adaptive_upload_budget.h"
+ 
+ #include <atomic>
+ #include <cwchar>
+@@ -140,7 +141,9 @@
+ DWORD WINAPI MonitorThread(LPVOID)
+ {
+     AdaptivePoolBudget adaptivePool;
+-    bool adaptiveWasOn = false;
++    bool adaptiveWasOn = false;
++    AdaptiveUploadBudget adaptiveUpload;
++    int lastUploadCeiling = -1;
+     for (unsigned seconds = 1;; ++seconds) {
+         Sleep(1000);
+         const Config cfg = LoadConfig(g_iniPath.c_str());
+@@ -159,13 +162,28 @@
+         SetLoadPeakDrainPages(cfg.loadPeakDrainPages);
+         SetUploadPageScreenRelease(cfg.uploadPageScreenRelease != 0, cfg.uploadPageScreenReleaseMs);  // live once its stub is installed
+         // UploadPagePreGrow (S-083): live; "tight" = the game's video memory within 1 GB of the DXGI budget (on), 1.5 GB below (off)
+-        static bool pageTight = false;
+-        {
+-            uint64_t vram = 0, budget = 0;
+-            if (LatestGameVram(&vram, &budget) && budget) pageTight = AllocatorTrimTightStep(pageTight, vram, budget, 1024ull << 20, false);
+-        }
+-        const bool pagePreGrow = cfg.uploadPagePreGrow != 0 && cfg.uploadMemoryKeep && UploadPagePreGrowReady();
+-        SetUploadPagePreGrow(pagePreGrow, cfg.uploadPagePreGrowTarget, cfg.uploadPagePreGrowQuietMs, cfg.uploadPageStats != 0, pageTight);
++        static bool pageTight = false;
++        int uploadCeiling = -1;
++        {
++            uint64_t vram = 0, budget = 0;
++            const bool known = LatestGameVram(&vram, &budget) && budget;
++            if (known) pageTight = AllocatorTrimTightStep(pageTight, vram, budget, 1024ull << 20, false);
++            if (cfg.adaptiveUploadMemory)
++                uploadCeiling = adaptiveUpload.Step(relief.upload || relief.shared, vram, known ? budget : 0);
++            else
++                adaptiveUpload.Reset();
++        }
++        if (uploadCeiling != lastUploadCeiling) {
++            Log("[adaptiveupload] page ceiling %d (-1 = original policy)", uploadCeiling);
++            lastUploadCeiling = uploadCeiling;
++        }
++        const int uploadBase = uploadCeiling < 0 ? cfg.uploadPagesToKeep
++                                               : AdaptiveUploadBudget::Limit(cfg.uploadPagesToKeep, uploadCeiling);
++        const int uploadTarget = uploadCeiling < 0 ? cfg.uploadPagePreGrowTarget
++                                                 : AdaptiveUploadBudget::Limit(cfg.uploadPagePreGrowTarget, uploadCeiling);
++        const bool effectivePageTight = pageTight || (uploadCeiling >= 0 && uploadCeiling <= 24);
++        const bool pagePreGrow = cfg.uploadPagePreGrow != 0 && cfg.uploadMemoryKeep && UploadPagePreGrowReady();
++        SetUploadPagePreGrow(pagePreGrow, uploadTarget, cfg.uploadPagePreGrowQuietMs, cfg.uploadPageStats != 0, effectivePageTight);
+         // LoadStagingRam (S-106): needs UploadPagePreGrow's probe and floor (it counts only video-memory pages against it)
+         {
+             static bool told = false;
+@@ -283,7 +301,7 @@
+             SetLoadPeakHandBackGate(loadPeakOnly);
+             // UploadPagePreGrow: its floor in play; UploadPagesToKeep during LoadPeakKeepsBack's episode or when tight
+             const int pagesToKeep = loadPeakRelief ? cfg.uploadPagesToKeep
+-                                                   : UploadPagePreGrowFloor(pagePreGrow, pageTight, cfg.uploadPagesToKeep, cfg.uploadPagePreGrowTarget);
++                                                   : UploadPagePreGrowFloor(pagePreGrow, effectivePageTight, uploadBase, uploadTarget);
+             SetUploadMemoryKeep(cfg.uploadMemoryKeep && !relief.upload, cfg.uploadMemoryKeepFrames, pagesToKeep,
+                                loadPeakOnly ? 0 : cfg.uploadReleaseRampFrames,
+                                loadPeakOnly ? UploadKeepLagFor(cfg.uploadMemoryKeepFrames) : 0);
+@@ -918,7 +936,7 @@
+     } else Log("[lumen] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+     if (cfg.uploadMemoryKeep) {
+         g_uploadHooked = ApplyUploadMemoryKeepFix(beforeGameCode);
+-        if (g_uploadHooked) SetUploadMemoryKeep(true, cfg.uploadMemoryKeepFrames, cfg.uploadPagesToKeep, cfg.uploadReleaseRampFrames);  // UploadPagePreGrow raises the floor at the first monitor tick
++        if (g_uploadHooked) SetUploadMemoryKeep(true, cfg.uploadMemoryKeepFrames, cfg.adaptiveUploadMemory ? AdaptiveUploadBudget::Limit(cfg.uploadPagesToKeep, AdaptiveUploadBudget::StartupPages) : cfg.uploadPagesToKeep, cfg.uploadReleaseRampFrames);
+     } else Log("[upload] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+     // GpuPoolKeepMB: the texture and buffer pools' 20-frame clean-up calls, only if > 0 at start-up; then the budget is live.
+     if (cfg.gpuPoolKeepIniMB != cfg.gpuPoolKeepMB)
+@@ -942,7 +960,7 @@
+     if (cfg.uploadPagePreGrow || cfg.uploadPageScreenRelease) {
+         if (g_uploadHooked) {
+             if (OPF_INSTALL("UploadPagePreGrow", InstallUploadPageAhead(beforeGameCode, cfg.uploadPagePreGrow != 0)) && cfg.uploadPagePreGrow)
+-                SetUploadPagePreGrow(true, cfg.uploadPagePreGrowTarget, cfg.uploadPagePreGrowQuietMs, cfg.uploadPageStats != 0, false);
++                SetUploadPagePreGrow(true, cfg.uploadPagePreGrowTarget, cfg.uploadPagePreGrowQuietMs, cfg.uploadPageStats != 0, cfg.adaptiveUploadMemory);
+         } else Log("[upage] UploadPagePreGrow / UploadPageScreenRelease need UploadMemoryKeep (its page floor): not installed");
+     } else Log("[upage] UploadPagePreGrow=0 in OblivionPerfFix.ini (takes a restart to switch on)");
+     // GpuSceneKeepCapacity: installed always (the policy logs the game's own resizes too); the ini switches the keeping live.
+diff --git a/src/OblivionPerfFix/src/memory/adaptive_upload_budget.h b/src/OblivionPerfFix/src/memory/adaptive_upload_budget.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/memory/adaptive_upload_budget.h
+@@ -0,0 +1,49 @@
++#pragma once
++#include <cstdint>
++
++namespace opf {
++// A ceiling on retained fast-allocator pages, not an allocation limit.
++// Only the existing monitor thread owns this state.
++class AdaptiveUploadBudget {
++public:
++    static constexpr std::uint64_t MiB = 1ull << 20;
++    static constexpr int RecoveryMiB = 128;
++    static constexpr int RecoverySamples = 5;
++    static constexpr int StartupPages = 16;
++
++    void Reset() noexcept { level_ = 0; good_ = 0; }
++
++    int Step(bool relief, std::uint64_t usage, std::uint64_t budget) noexcept {
++        if (relief || !budget || usage >= budget) {
++            Reset();
++            return StartupPages;
++        }
++        const auto freeMiB = (budget - usage) / MiB;
++        while (level_ > 0 && freeMiB < Headroom[level_]) {
++            --level_;
++            good_ = 0;
++        }
++        if (level_ < 3 && freeMiB >= Headroom[level_ + 1] + RecoveryMiB) {
++            if (++good_ >= RecoverySamples) {
++                ++level_;
++                good_ = 0;
++            }
++        } else {
++            good_ = 0;
++        }
++        return Pages[level_];
++    }
++
++    // Never increase a user's configured floor. The engine's original floor
++    // remains protected by SetUploadMemoryKeep.
++    static int Limit(int configured, int ceiling) noexcept {
++        return configured < ceiling ? configured : ceiling;
++    }
++
++private:
++    static constexpr int Pages[4] = {16, 24, 32, 40};
++    static constexpr std::uint64_t Headroom[4] = {0, 512, 1536, 2048};
++    int level_ = 0;
++    int good_ = 0;
++};
++} // namespace opf
