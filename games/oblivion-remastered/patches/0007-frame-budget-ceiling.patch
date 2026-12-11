@@ -1,0 +1,121 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -241,7 +241,8 @@
+                                        // for the next frame when the game thread is already that long (or the recent median + 4 ms)
+                                        // into the frame; needs StreamInBudget 1/2 and NpcCreationPacing's frame clock; never twice
+                                        // in a row; live
+-    int streamInHeavySkipMax = 8;      // not in the shipped ini: at most this many skipped frames per level (1..30)
++    int streamInHeavySkipMax = 8;      // not in the shipped ini: at most this many skipped frames per level (1..30)
++    int frameBudgetTargetFPS = 0;      // Game Optimizer: opt-in 24..60 FPS streaming trigger ceiling; 0 = upstream
+     int physicsSubstepCap = 1;         // PhysicsSubstepCap (physkey 2026-11-20): physics/physics_substep_cap.cpp, 1 = the physics
+                                        // settings' MaxSubstepDeltaTime 0.02 -> 0.03 and MaxSubsteps 6 -> 4 (as the two Engine.ini lines;
+                                        // not bit for bit); set on the game thread at AddToWorld (shares the StreamRegisterGranularity hook); live
+@@ -3830,7 +3831,8 @@
+ };
+ bool StreamHeavySkipFindFields(const uint8_t* addToWorld, size_t searchBytes, StreamHeavySkipFields* out);  // each pattern once
+ void StreamHeavySkipInstallFields(const uint8_t* addToWorld);  // install: find them (one log line either way)
+-void SetStreamInHeavySkip(int ms, int maxPerLevel);  // monitor thread, every second (live; 0 off)
++void SetStreamInHeavySkip(int ms, int maxPerLevel);  // monitor thread, every second (live; 0 off)
++void SetFrameBudgetTargetFPS(int fps);  // monitor thread; 0 or 24..60
+ bool StreamHeavySkipBeforeAdd(const void* world, const void* level, bool considerTimeLimit);  // game thread, every AddToWorld call: true = skip
+ bool NpcPacingFrameClock(uint64_t* startUs, uint64_t* elapsedUs);  // npcs/npc_pacing.cpp, game thread: the frame start (cap sleep end) and time since
+ struct StreamHeavySkipTestStats {
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -109,7 +109,8 @@
+     c.streamRegisterGranularity = get(L"Fixes", L"StreamRegisterGranularity", c.streamRegisterGranularity);
+     c.streamInBudget = get(L"Fixes", L"StreamInBudget", c.streamInBudget);
+     c.streamInHeavySkipMs = get(L"Fixes", L"StreamInHeavySkipMs", c.streamInHeavySkipMs);
+-    c.streamInHeavySkipMax = get(L"Fixes", L"StreamInHeavySkipMax", c.streamInHeavySkipMax);
++    c.streamInHeavySkipMax = get(L"Fixes", L"StreamInHeavySkipMax", c.streamInHeavySkipMax);
++    c.frameBudgetTargetFPS = get(L"Fixes", L"FrameBudgetTargetFPS", c.frameBudgetTargetFPS);
+     c.navQueryPriority = get(L"Fixes", L"NavQueryPriority", c.navQueryPriority);
+     c.physicsSubstepCap = get(L"Fixes", L"PhysicsSubstepCap", c.physicsSubstepCap);
+     c.lumenCardsNarrow = get(L"Fixes", L"LumenCardsNarrow", c.lumenCardsNarrow);
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -396,7 +396,8 @@
+                        cfg.gcPrepAheadWindowMs);  // GcPrepAhead (live once installed)
+         SetStreamRegisterGranularity(cfg.streamRegisterGranularity);  // the key (live); applied on the game thread at AddToWorld
+         SetStreamInBudget(cfg.streamInBudget);  // StreamInBudget (live); applied on the game thread at AddToWorld
+-        SetStreamInHeavySkip(cfg.streamInHeavySkipMs, cfg.streamInHeavySkipMax);  // StreamInHeavySkipMs (live; needs StreamInBudget)
++        SetFrameBudgetTargetFPS(cfg.frameBudgetTargetFPS);
++        SetStreamInHeavySkip(cfg.streamInHeavySkipMs, cfg.streamInHeavySkipMax);  // StreamInHeavySkipMs (live; needs StreamInBudget)
+         SetNavQueryPriority(cfg.navQueryPriority);  // NavQueryPriority (live); applied on the game thread at AddToWorld
+         SetPhysicsSubstepCap(cfg.physicsSubstepCap);  // PhysicsSubstepCap (live); applied on the game thread at AddToWorld
+         if (g_lumenNarrowHooked) SetLumenCardsNarrow(cfg.lumenCardsNarrow);  // LumenCardsNarrow: live once installed (render thread forgets on a change)
+diff --git a/src/OblivionPerfFix/src/streaming/stream_granularity.cpp b/src/OblivionPerfFix/src/streaming/stream_granularity.cpp
+--- a/src/OblivionPerfFix/src/streaming/stream_granularity.cpp
++++ b/src/OblivionPerfFix/src/streaming/stream_granularity.cpp
+@@ -43,7 +43,8 @@
+ // takes effect at the next AddToWorld call: a live key change shows in `get` once a level streams in. (Lab: when the
+ // AddToWorld detour is installed by BodyAddProbe (both on), its hook calls StreamGranBeforeAdd instead.)
+ // The monitor thread only passes the key (SetStreamRegisterGranularity); all reads and writes are on the game thread.
+-#include "common.h"
++#include "common.h"
++#include "frame_budget_threshold.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -559,7 +560,8 @@
+     std::atomic<unsigned> elapsedN{0};
+ };
+ HsStats hst;
+-std::atomic<int> g_hsKey{0}, g_hsMax{8};
++std::atomic<int> g_hsKey{0}, g_hsMax{8};
++std::atomic<int> g_frameBudgetTargetFPS{0};
+ StreamHeavySkipFields g_hsf;  // found at install (InstallStreamRegisterGranularity)
+ 
+ void HsStatsReset()
+@@ -614,7 +616,8 @@
+     }
+     hs.frameDecided = true;
+     const float median = HsMedian();
+-    const float threshold = std::max(static_cast<float>(hs.keyMs), hs.ringN ? median + 4.0f : 0.0f);
++    const float legacyThreshold = std::max(static_cast<float>(hs.keyMs), hs.ringN ? median + 4.0f : 0.0f);
++    const float threshold = FrameBudgetThreshold(legacyThreshold, g_frameBudgetTargetFPS.load(std::memory_order_relaxed));
+     hs.ring[hs.ringNext] = static_cast<float>(elapsedMs);
+     hs.ringNext = (hs.ringNext + 1) % kHsRing;
+     if (hs.ringN < kHsRing) ++hs.ringN;
+@@ -728,7 +731,15 @@
+ }
+ 
+ // Monitor thread, once per second: the key (live). 0 off, 10..100 ms; out of range = off. Max 1..30 (else 8).
+-void SetStreamInHeavySkip(int ms, int maxPerLevel)
++void SetFrameBudgetTargetFPS(int fps)
++{
++    const int normalized = FrameBudgetTargetNormalize(fps);
++    if (g_frameBudgetTargetFPS.exchange(normalized, std::memory_order_relaxed) != normalized)
++        Log("[framebudget] target %d FPS (0 = upstream); streaming trigger ceiling %.2f ms", normalized,
++            normalized ? FrameBudgetThreshold(1000.0f, normalized) : 0.0f);
++}
++
++void SetStreamInHeavySkip(int ms, int maxPerLevel)
+ {
+     if (ms != 0 && (ms < 10 || ms > 100)) ms = 0;
+     if (maxPerLevel < 1 || maxPerLevel > 30) maxPerLevel = 8;
+diff --git a/src/OblivionPerfFix/src/streaming/frame_budget_threshold.h b/src/OblivionPerfFix/src/streaming/frame_budget_threshold.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/streaming/frame_budget_threshold.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++namespace opf {
++// A ceiling on the existing heavy-streaming-skip trigger, not an FPS limiter.
++// Elapsed time is game-thread work since the upstream pacing clock edge.
++constexpr int FrameBudgetTargetNormalize(int fps) noexcept {
++    return fps >= 24 && fps <= 60 ? fps : 0;
++}
++constexpr float FrameBudgetReserveMs = 5.0f;
++
++constexpr float FrameBudgetThreshold(float legacy, int targetFps) noexcept {
++    const int fps = FrameBudgetTargetNormalize(targetFps);
++    if (!fps) return legacy;
++    const float deadline = 1000.0f / static_cast<float>(fps) - FrameBudgetReserveMs;
++    return legacy < deadline ? legacy : deadline;
++}
++} // namespace opf
