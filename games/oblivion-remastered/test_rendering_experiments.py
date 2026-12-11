@@ -39,6 +39,12 @@ class RenderingTests(unittest.TestCase):
     def test_commands_pairing(self):
         lines = commands(make_plan(OBSERVED))
         self.assertEqual(len(lines), 24)
+        self.assertIn("-Scenario gpu-check", lines[0])
+        self.assertIn("-Pass perf", lines[0])
+        self.assertIn("-Scenario leyawiin-forest", commands(make_plan(OBSERVED), scenario="leyawiin-forest")[0])
+        self.assertIn("-Pass all", commands(make_plan(OBSERVED), scenario="leyawiin-forest")[0])
+        with self.assertRaises(ValueError):
+            commands(make_plan(OBSERVED), scenario="invalid")
         self.assertIn("shadow-bias-A1", lines[0])
         self.assertIn("shadow-bias-B1", lines[1])
         self.assertIn("shadow-bias-B2", lines[2])

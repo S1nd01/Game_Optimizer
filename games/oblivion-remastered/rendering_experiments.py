@@ -14,7 +14,7 @@ FOG = "r.VolumetricFog.GridPixelSize"
 
 
 def number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def make_plan(observed):
@@ -61,11 +61,15 @@ def make_plan(observed):
     return {"experiments": experiments, "skipped": skipped}
 
 
-def commands(plan, repeats=3):
+def commands(plan, repeats=3, scenario="gpu-check"):
+    if scenario not in ("gpu-check", "leyawiin-forest", "cheydinhal"):
+        raise ValueError("Unsupported benchmark scenario")
     if type(repeats) is not int or not 3 <= repeats <= 10:
         raise ValueError("Use 3..10 paired runs")
     # Only use known labels, CVar keys and finite numeric values from make_plan.
-    common = r".\tools\Run-Benchmark.ps1 -Scenario cheydinhal -Profile own -Session fresh -After close -MenuPsoWait -Pass all"
+    pass_mode = "perf" if scenario == "gpu-check" else "all"
+    common = (r".\tools\Run-Benchmark.ps1" + f" -Scenario {scenario} -Profile own"
+              f" -Session fresh -After close -MenuPsoWait -Pass {pass_mode}")
     output = []
     for exp in plan["experiments"]:
         name = exp["name"]
@@ -95,12 +99,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("observed", type=Path)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--scenario", choices=("gpu-check", "leyawiin-forest", "cheydinhal"), default="gpu-check")
     args = parser.parse_args()
     plan = make_plan(json.loads(args.observed.read_text(encoding="utf-8-sig")))
     print("# Candidate readback expectations (verify after every load)")
     print(json.dumps(plan, indent=2))
     print("# Review commands; execute individually from upstream checkout only after setup.")
-    print("\n".join(commands(plan, args.repeats)))
+    print("\n".join(commands(plan, args.repeats, args.scenario)))
 
 
 if __name__ == "__main__":
