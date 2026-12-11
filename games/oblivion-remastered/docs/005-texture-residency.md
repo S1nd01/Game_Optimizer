@@ -1,0 +1,19 @@
+# Experiment 005 — Texture streaming and local residency
+
+Experimental, no performance claim. Apply patches 0001, 0002, 0003 and 0004 in order to pinned upstream v2.0.0. All new flags default off.
+
+## 0003: virtual texture uploads, not texture pool size
+
+Upstream stream_behind_loading.cpp saves r.Streaming.PoolSize, sets it to 1 MiB during transitions, then restores it and streams before fade-to-game. Do not write this CVar every second or replace that loading logic. Upstream vt_streaming_uploads.cpp already checks the registered CVar r.VT.MaxUploadsPerFrame.Streaming and restores the replaced value on zero. Reuse that path. AdaptiveVtStreaming=1, VtStreamingUploads=0: delegate to the game when pressure is present, loading/unknown loading state, missing telemetry, or headroom <1280 MiB; after five consecutive samples >=1536 MiB in known gameplay, request 8 uploads/frame (upstream reports default 4 on its tested build). Explicit nonzero VtStreamingUploads wins. More uploads can increase GPU/CPU load; this is a visual-convergence experiment, NOT a direct FPS gain or VRAM cap. No change to mip bias, texture resolution or VT physical pool. If 8 is below a customized native setting it can reduce upload throughput; test with the default game setting. Sampling once a second is not instantaneous, so transition detection may lag.
+
+## Conventional texture budget experiment (not a runtime patch)
+
+Use the upstream benchmark tool with -Cvars and its documented setup. Record the actual r.Streaming.PoolSize after load at the selected graphics preset. First compare baseline with a reduction of 256 MiB, then 512 MiB only if the previous reduction is visually acceptable and leaves at least 1024 MiB (an experimental guard, not a universal optimum). Example only if baseline is 2048 MiB: test 1792, then 1536. From upstream checkout: tools/Run-Benchmark.ps1 -Label pool1792 -Cvars @{ 'r.Streaming.PoolSize' = 1792 }. Confirm readback after each transition; invalid if overridden by game. Do not assume settings persist, or that this pool includes virtual textures or all VRAM. Compare nearby surfaces, distant terrain, rapid turns and door transitions; reject obvious blur, pop-in or increased tail latency. No Engine.ini edits forced by this project.
+
+## 0004: residency local reserve
+
+Existing ResidencyFreshNew stamps newly made resident resources as recent only if local space fits and local+nonlocal space leaves a 256 MiB margin. It accounts for admissions within a cached 100 ms DXGI sample. Preserve its aggregate test, locks, timestamps, cached accounting, eviction behavior and use of taken spares. Add optional local reserve after admitting the object, independent of aggregate headroom. ResidencyLocalReserveMB=256 is first test; zero is the default (upstream strict local fit). Values clamped 0..1024. The extra gate uses subtraction to avoid unsigned wraparound. It is not a GPU memory reservation or hard residency cap: a rejected fresh stamp takes the original game's LRU insertion order. It may make subsequent paging worse; use only if measurements support it. No change to Evict/MakeResident, fences or active allocations. Atomic config read, no new lock or thread.
+
+## Validation
+
+Separate switches, use same DLL: original policies, VT only, residency only, both, with earlier adaptive flags fixed. Begin with earlier flags off to isolate each change. Compare upstream DLL too; three or more repeated runs per condition, identical route/graphics/shader-cache condition. Record [vtup], [adaptivevt], [resfresh], [mem], GPU/CPU timing, hitch counts, texture detail convergence. Check game executable selftests separately and compare capped 30 FPS with real-time motion/audio. CI standalone tests verify hysteresis, unknown/loading/pressure cases and residency boundaries/overflow-safe local check. Full Windows compilation is not a gameplay test. No merge before validation.

@@ -1,0 +1,16 @@
+{
+  "active": {
+    "lumen": false,
+    "virtual_shadows": false,
+    "volumetric_fog": false,
+    "nanite": false,
+    "temporal_upscaler": false
+  },
+  "cvars": {
+    "r.Lumen.ScreenProbeGather.DownsampleFactor": null,
+    "r.Shadow.Virtual.ResolutionLodBiasDirectional": null,
+    "r.VolumetricFog.GridPixelSize": null
+  },
+  "foliage_trim": null,
+  "frame_generation": null
+}

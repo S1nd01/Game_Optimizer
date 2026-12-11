@@ -1,0 +1,194 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -181,7 +181,8 @@
+                                        // (start-up install, then live): 0 off, 1 on (lab: 2 observe, 3 fix timed, 4 fix + helpers). Default 0 until the release
+     bool restoreFsrAfterAltTab = true; // RestoreFsrAfterAltTab: FSR (and frame generation) back on when a menu up at focus gain closes
+     bool lumenKeepArrayCapacity = true; // LumenKeepArrayCapacity: Lumen scene arrays keep their capacity instead of shrink/grow copies
+-    int lumenGroupsPrior = 2600000;     // LumenGroupsPrior (entries of 80 B; 0 = off): PrimitiveGroups grows straight to it from 1/32 of it (live)
++    int lumenPriorRamReserveMB = 0;    // Game Optimizer: optional physical RAM admission reserve (MiB)
++    int lumenGroupsPrior = 2600000;     // LumenGroupsPrior (entries of 80 B; 0 = off): PrimitiveGroups grows straight to it from 1/32 of it (live)
+     bool uploadMemoryKeep = true;      // UploadMemoryKeep: keep empty D3D12 upload pools/pages between streaming bursts
+     int uploadMemoryKeepFrames = 0;    // not in the shipped ini: frames empty upload pools are kept; 0 = the whole session (game: 20)
+     bool adaptiveUploadMemory = false; // Game Optimizer: opt-in fast-allocator page ceiling
+@@ -1972,7 +1973,8 @@
+ bool LatestGameVram(uint64_t* used, uint64_t* budget);  // memory_monitor.cpp: last DXGI sample (bytes); false = none yet
+ // memory_monitor.cpp: the last sample's commit room (available commit + page file growth room) and available commit alone
+ // (bytes); false = no sample yet.
+-bool LatestCommitRoom(uint64_t* room, uint64_t* available);
++bool LatestCommitRoom(uint64_t* room, uint64_t* available);
++uint64_t LatestPhysicalRamFree();  // latest monitor sample in bytes; 0 if unavailable
+ // shader_screen.cpp (ShaderScreenAfterDriverChange, game bug): the start-up's Save_Settings check (which decides the
+ // game's first-launch shader screen) answers "no save" once after the graphics card or driver changed
+ bool ApplyShaderScreenAfterDriverChange(bool beforeGameCode, const wchar_t* dir);  // start-up only; dir: the DLL's folder
+@@ -2985,7 +2987,8 @@
+ // LumenGroupsPrior (part of LumenKeepArrayCapacity): PrimitiveGroups grows go straight to this many entries once a scene
+ // holds 1/32 of it, while Windows' commit room (available + page file growth, the memory monitor's last sample) stays at
+ // least minCommitRoomMB above the block; 0 entries = fix 12's doubling alone. Live.
+-void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB);
++void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB);
++void SetLumenPriorRamReserve(int mb);  // startup / monitor; 0 = upstream
+ // Self-test only: pretend commit room and available commit (MB; free -1 = same as room); room -1 = the monitor's sample,
+ // -2 = not known. And set the grow policy's session peak (entries).
+ void LumenPriorTestCommitRoom(int64_t roomMB, int64_t freeMB);
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -71,7 +71,8 @@
+     c.hdrSaveThumbnail = get(L"Fixes", L"HdrSaveThumbnail", c.hdrSaveThumbnail) != 0;
+     c.restoreFsrAfterAltTab = get(L"Fixes", L"RestoreFsrAfterAltTab", c.restoreFsrAfterAltTab) != 0;
+     c.lumenKeepArrayCapacity = get(L"Fixes", L"LumenKeepArrayCapacity", c.lumenKeepArrayCapacity) != 0;
+-    c.lumenGroupsPrior = get(L"Fixes", L"LumenGroupsPrior", c.lumenGroupsPrior);
++    c.lumenPriorRamReserveMB = get(L"Fixes", L"LumenPriorRamReserveMB", c.lumenPriorRamReserveMB);
++    c.lumenGroupsPrior = get(L"Fixes", L"LumenGroupsPrior", c.lumenGroupsPrior);
+     if (c.lumenGroupsPrior < 0) c.lumenGroupsPrior = 0;
+     if (c.lumenGroupsPrior > 16 * 1024 * 1024) c.lumenGroupsPrior = 16 * 1024 * 1024;  // the grow policy's sanity cap
+     c.uploadMemoryKeep = get(L"Fixes", L"UploadMemoryKeep", c.uploadMemoryKeep) != 0;
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -296,7 +296,10 @@
+         SetPowerAttackAnimKeep(cfg.powerAttackAnimKeep);  // PowerAttackAnimKeep: no effect unless installed at start-up
+         SetFlowOverlapsOnce(cfg.flowOverlapsOnce);    // FlowOverlapsOnce: no effect unless installed at start-up
+         if (g_lumenHooked) SetLumenKeepCapacityEnabled(cfg.lumenKeepArrayCapacity && !relief.lumen);
+-        if (g_lumenHooked) SetLumenGroupsPrior(cfg.lumenGroupsPrior, LumenPriorSpareMB(cfg));  // also logs its decisions
++        if (g_lumenHooked) {
++            SetLumenPriorRamReserve(cfg.lumenPriorRamReserveMB);
++            SetLumenGroupsPrior(cfg.lumenGroupsPrior, LumenPriorSpareMB(cfg));  // also logs its decisions
++        }
+         if (g_uploadHooked) {
+             // LoadPeakKeepsBack alone: no release ramp, and the keep's pools are handed back only in loading frames (review s001rev
+             // S2-5: a screen that ends first keeps them, so the hand-back's long clean-up frame stays behind the screen)
+@@ -947,7 +950,8 @@
+         g_lumenHooked = ApplyLumenKeepCapacityFix(beforeGameCode);
+         if (g_lumenHooked) {
+             SetLumenKeepCapacityEnabled(true);
+-            SetLumenGroupsPrior(cfg.lumenGroupsPrior, LumenPriorSpareMB(cfg));
++            SetLumenPriorRamReserve(cfg.lumenPriorRamReserveMB);
++            SetLumenGroupsPrior(cfg.lumenGroupsPrior, LumenPriorSpareMB(cfg));
+         }
+     } else Log("[lumen] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+     if (cfg.uploadMemoryKeep) {
+diff --git a/src/OblivionPerfFix/src/memory/memory_monitor.cpp b/src/OblivionPerfFix/src/memory/memory_monitor.cpp
+--- a/src/OblivionPerfFix/src/memory/memory_monitor.cpp
++++ b/src/OblivionPerfFix/src/memory/memory_monitor.cpp
+@@ -315,7 +315,8 @@
+ // The latest sample's video memory (bytes; 0 = not known yet), for VramCounterFix's game-thread reads.
+ std::atomic<uint64_t> g_lastVram{0}, g_lastVramBudget{0};
+ // The latest sample's commit room (available commit + page file growth room, bytes), for LumenGroupsPrior's gate.
+-std::atomic<uint64_t> g_lastCommitRoom{0}, g_lastCommitFree{0};
++std::atomic<uint64_t> g_lastCommitRoom{0}, g_lastCommitFree{0};
++std::atomic<uint64_t> g_lastRamFree{0};
+ std::atomic<bool> g_commitKnown{false};
+ 
+ }  // namespace
+@@ -329,7 +330,9 @@
+     return *budget != 0;
+ }
+ 
+-bool LatestCommitRoom(uint64_t* room, uint64_t* available)
++uint64_t LatestPhysicalRamFree() { return g_lastRamFree.load(std::memory_order_relaxed); }
++
++bool LatestCommitRoom(uint64_t* room, uint64_t* available)
+ {
+     const bool known = g_commitKnown.load(std::memory_order_acquire);  // first: the values below are at least that sample's
+     *room = g_lastCommitRoom.load(std::memory_order_relaxed);
+@@ -1380,7 +1383,8 @@
+         }
+     }
+     g_lastVram.store(s.vram, std::memory_order_relaxed);
+-    g_lastVramBudget.store(s.vramBudget, std::memory_order_relaxed);
++    g_lastVramBudget.store(s.vramBudget, std::memory_order_relaxed);
++    g_lastRamFree.store(s.ramTotal ? s.ramFree : 0, std::memory_order_relaxed);
+     if (s.ramTotal) {  // GlobalMemoryStatusEx answered
+         g_lastCommitRoom.store(s.commitFree + s.commitGrow, std::memory_order_relaxed);
+         g_lastCommitFree.store(s.commitFree, std::memory_order_relaxed);
+diff --git a/src/OblivionPerfFix/src/streaming/stream_churn.cpp b/src/OblivionPerfFix/src/streaming/stream_churn.cpp
+--- a/src/OblivionPerfFix/src/streaming/stream_churn.cpp
++++ b/src/OblivionPerfFix/src/streaming/stream_churn.cpp
+@@ -82,7 +82,8 @@
+ // Sites are found by code shape and every target is checked before anything is written (otherwise the fix stays
+ // off with a log line); see the patterns below. Calls are redirected through stubs placed so that only the two high
+ // bytes of each rel32 change (one atomic write where possible, as ClothConfigCache does).
+-#include "common.h"
++#include "common.h"
++#include "../memory/lumen_prior_ram.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -218,7 +219,9 @@
+ std::atomic<int32_t> g_lumenCapacity[kLumenSites];  // largest ArrayMax seen per array (for the log)
+ // LumenGroupsPrior (entries; 0 = off) and its commit gate; set once a second from the ini (SetLumenGroupsPrior).
+ std::atomic<int64_t> g_lumenGroupsPrior{0};
+-std::atomic<int64_t> g_lumenPriorRoomMB{2048};  // commit room that must be left beyond the prior's block
++std::atomic<int64_t> g_lumenPriorRoomMB{2048};  // commit room that must be left beyond the prior's block
++std::atomic<int> g_lumenPriorRamReserveMB{0};
++std::atomic<bool> g_priorEvtRamDenied{false};
+ std::atomic<int64_t> g_priorTestRoomMB{-1};     // self-test only: pretend commit room (MB); -1 = the monitor's sample, -2 = unknown
+ std::atomic<int64_t> g_priorTestFreeMB{-1};     // self-test only: pretend available commit (MB, without page file growth)
+ // The last prior decision, logged by the monitor thread (the grow runs on a worker inside the Lumen task the render thread
+@@ -321,7 +324,10 @@
+             }
+             const uint64_t block = static_cast<uint64_t>(prior) * 80;
+             const uint64_t need = block + (static_cast<uint64_t>(g_lumenPriorRoomMB.load(std::memory_order_relaxed)) << 20);
+-            const bool take = known && room >= need && avail >= block;
++            const int ramReserve = g_lumenPriorRamReserveMB.load(std::memory_order_relaxed);
++            const bool ramOK = !ramReserve || LumenPriorRamAllowed(LatestPhysicalRamFree(), block, ramReserve);
++            const bool take = known && room >= need && avail >= block && ramOK;
++            g_priorEvtRamDenied.store(!ramOK, std::memory_order_relaxed);
+             if (take) want = prior;
+             (take ? g_priorTaken : g_priorRefused).fetch_add(1, std::memory_order_relaxed);
+             g_priorEvtNum.store(num, std::memory_order_relaxed);
+@@ -1225,7 +1231,14 @@
+     if (pool) g.poolClean = pool;
+ }
+ 
+-void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB)
++void SetLumenPriorRamReserve(int mb)
++{
++    const int value = LumenRamReserveClamp(mb);
++    if (g_lumenPriorRamReserveMB.exchange(value, std::memory_order_relaxed) != value)
++        Log("[lumenram] physical RAM reserve %d MiB (0 = upstream)", value);
++}
++
++void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB)
+ {
+     if (entries < 0) entries = 0;
+     if (entries > kMaxGroupsCapacity) entries = kMaxGroupsCapacity;
+@@ -1254,8 +1267,11 @@
+     if (g_priorEvtTaken.load())
+         Log("[lumen] PrimitiveGroups at %lld entries (capacity %lld): grown straight to LumenGroupsPrior %lld (%.0f MiB), "
+             "commit available %.1f GB, room %.1f GB%s", num, from, prior, blockMB, freeMB / 1024.0, roomMB / 1024.0, more);
+-    else if (roomMB < 0)
+-        Log("[lumen] PrimitiveGroups at %lld entries (capacity %lld): LumenGroupsPrior skipped, Windows' commit not known yet: "
++    else if (g_priorEvtRamDenied.load(std::memory_order_relaxed))
++        Log("[lumenram] PrimitiveGroups at %lld entries (capacity %lld): optional prior %lld skipped by physical RAM guard; normal growth%s",
++            num, from, prior, more);
++    else if (roomMB < 0)
++        Log("[lumen] PrimitiveGroups at %lld entries (capacity %lld): LumenGroupsPrior skipped, Windows' commit not known yet: "
+             "doubled as before%s", num, from, more);
+     else
+         Log("[lumen] PrimitiveGroups at %lld entries (capacity %lld): LumenGroupsPrior skipped (commit available %.1f GB, room "
+diff --git a/src/OblivionPerfFix/src/memory/lumen_prior_ram.h b/src/OblivionPerfFix/src/memory/lumen_prior_ram.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/memory/lumen_prior_ram.h
+@@ -0,0 +1,18 @@
++#pragma once
++#include <cstdint>
++
++namespace opf {
++constexpr int LumenRamReserveClamp(int mb) noexcept {
++    return mb < 0 ? 0 : mb > 8192 ? 8192 : mb;
++}
++
++// Zero preserves upstream's commit-only admission rule.
++// Free RAM == 0 (including missing telemetry) cannot admit an optional prior.
++constexpr bool LumenPriorRamAllowed(std::uint64_t freeBytes,
++                                    std::uint64_t blockBytes,
++                                    int reserveMB) noexcept {
++    const auto reserve = static_cast<std::uint64_t>(LumenRamReserveClamp(reserveMB)) << 20;
++    if (!reserve) return true;
++    return freeBytes >= blockBytes && freeBytes - blockBytes >= reserve;
++}
++} // namespace opf
