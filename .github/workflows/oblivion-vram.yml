@@ -1,7 +1,7 @@
-name: Oblivion rendering efficiency validation
+name: Game Optimizer v0.9.0 alpha validation
 on:
   push:
-    branches: ['feature/rendering-efficiency']
+    branches: ['release/v0.9.0-alpha']
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,7 +49,7 @@ jobs:
       - name: Test generators and analysis
         working-directory: games/oblivion-remastered
         run: |
-          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py test_nanite_lumen_profiles.py test_shader_profiles.py test_frame_budget_profiles.py test_rendering_experiments.py
+          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py test_nanite_lumen_profiles.py test_shader_profiles.py test_frame_budget_profiles.py test_rendering_experiments.py test_alpha_profiles.py test_gameplay_timing.py
           python3 generate_profiles.py
           python3 generate_adaptive_profiles.py
           python3 generate_upload_profiles.py
@@ -57,6 +57,7 @@ jobs:
           python3 generate_nanite_lumen_profiles.py
           python3 generate_shader_profiles.py
           python3 generate_frame_budget_profiles.py
+          python3 generate_alpha_profiles.py
   windows-build:
     needs: policy
     runs-on: windows-2022
@@ -123,6 +124,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Shader profile generation failed' }
           python generate_frame_budget_profiles.py
           if ($LASTEXITCODE -ne 0) { throw 'Frame budget profile generation failed' }
+          python generate_alpha_profiles.py
+          if ($LASTEXITCODE -ne 0) { throw 'Alpha profile generation failed' }
           New-Item -ItemType Directory -Force generated/package | Out-Null
           Copy-Item upstream/src/OblivionPerfFix/build/OblivionPerfFix.dll generated/package/
           Copy-Item generated/adaptive/*.ini generated/package/
@@ -131,14 +134,17 @@ jobs:
           Copy-Item generated/nanite-lumen/*.ini generated/package/
           Copy-Item generated/shader/*.ini generated/package/
           Copy-Item generated/frame-budget/*.ini generated/package/
-          Copy-Item rendering_experiments.py,rendering-baseline.example.json,analyze_frametimes.py generated/package/
+          Copy-Item generated/alpha/*.ini generated/package/
+          Copy-Item rendering_experiments.py,rendering-baseline.example.json,analyze_frametimes.py,analyze_gameplay_timing.py,gameplay-timing.example.csv generated/package/
           Copy-Item upstream/LICENSE generated/package/LICENSE.txt
           Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md,docs/005-texture-residency.md,docs/006-nanite-lumen.md,docs/007-shader-scheduler.md,docs/008-frame-budget.md,docs/009-rendering-efficiency.md generated/package/
+          Copy-Item docs/010-alpha-quickstart.md generated/package/README-ALPHA.md
+          @('Game_Optimizer v0.9.0 Alpha', "Commit: $env:GITHUB_SHA", 'Upstream: fe08ed1672de3d9af5b70b3c11790c606208c9b6', "Run: $env:GITHUB_RUN_ID", 'Experimental; no game executable validation') | Set-Content generated/package/BUILD-INFO.txt -Encoding ascii
           Get-ChildItem generated/package -File | Sort-Object Name | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           } | Set-Content generated/package/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-rendering-efficiency-build
+          name: Game_Optimizer-v0.9.0-alpha
           path: games/oblivion-remastered/generated/package/
           if-no-files-found: error
