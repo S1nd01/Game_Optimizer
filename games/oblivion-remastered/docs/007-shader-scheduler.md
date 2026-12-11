@@ -1,0 +1,17 @@
+# Experiment 007 — PSO scheduler
+
+Experimental and opt-in. The previous five-patch Windows DLL build passed; no game-executable selftests or on-device benchmarks yet.
+
+## Thread-pool sizing: startup-only experiment, no new hook
+
+Upstream pso_pool.cpp uses logical processors minus two for PsoCompileThreadPool=-1 (10 on a 12-logical-processor system, assuming all 12 are usable). UE's PSO pool is separate from task-graph workers; it still competes for CPU/cache/memory. Compare -1, 4 and 6 on Ryzen 5 7535HS. Restart between runs. Keep PsoCompileThreadPoolPriority at its existing -1 (below normal), TaskWaitDeadlockGuard=1, ShaderScreenAfterDriverChange=1. Never dynamically change pool size: Unreal's priority-boost path assumes the startup pool mode is invariant. Preserve the upstream Engine.ini override handling; remove conflicting PSO size/percent overrides before testing and verify [psopool] logs. Four workers do not reserve eight physical/logical processors for the game; Windows schedules all threads.
+
+## Patch 0006: AdaptivePsoMenuBudget
+
+Original PsoPrecompileFastBudgetMs=4 bounds the render-thread dispatch time for the mod's faster PSO mode in menus/startup. It is not a GPU time budget or a hard bound on compilation. The original faster mode already yields during gameplay, uses normal Fast values during loading / dedicated shader screen, and has cold-cache queue/driver/60-second guards. Preserve these, including the default queue threshold of 1000 and the deadlock guard.
+
+With AdaptivePsoMenuBudget=1, start at min(configured normalized budget, 2 ms). Once per existing monitor sample, compute min(free physical RAM, available commit excluding future page-file growth). Missing telemetry => zero. If <1536 MiB or existing RAM/commit relief is active, return to the reduced budget immediately. Recover the configured budget only after five consecutive samples >=2560 MiB. The interval between thresholds retains the state and breaks a recovery streak. Never increase above max(1, configured), including explicit 1 ms. The upstream game-thread timer applies changes at its next check; actual delay is not guaranteed. Loading screens, dedicated shader screen, original game's own Fast requests and normal gameplay are unchanged; in-game menu acceleration stays off by default. No extra thread, lock, hook or shader change, O(1) time and space. This is memory-aware pacing, not a CPU utilization controller or an on-demand shader compiler. May extend time until all pipelines are compiled and thereby worsen later stutters.
+
+## Validation
+
+Apply patches 0001..0006 in order. Compare auto/4/6 worker sizes with adaptive menu budget off first, then compare adaptive on/off at the chosen pool size. Generated profiles provide all six combinations with earlier memory features both off and grouped on; keep VT boost, residency extra reserve, foliage trim and Lumen RAM guard off in these isolated comparisons. Compare stock upstream DLL to patched baseline too. At least three runs per condition, cold and warm cache separate; don't delete shared driver caches indiscriminately. Capture main-menu response, total precompile time, loading duration, [psopool], [pso], [adaptivepso], [taskwait], [mem], frametime distribution, RAM/commit, CPU/GPU utilization and clocks. Verify timed gameplay/audio with a 30 FPS cap. Actual on-demand pipelines may still stall. Reject slower loading/precompile or worse gameplay stutter unless the measured trade-off is acceptable. No merge before game-executable selftests and hardware validation.
