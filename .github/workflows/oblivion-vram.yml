@@ -1,7 +1,7 @@
-name: Oblivion upload memory validation
+name: Oblivion texture and residency validation
 on:
   push:
-    branches: ['feature/adaptive-upload-memory']
+    branches: ['feature/texture-residency']
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,6 +21,10 @@ jobs:
           git apply ../patches/0001-adaptive-vram-pool.patch
           git apply --check ../patches/0002-adaptive-upload-memory.patch
           git apply ../patches/0002-adaptive-upload-memory.patch
+          git apply --check ../patches/0003-adaptive-vt-streaming.patch
+          git apply ../patches/0003-adaptive-vt-streaming.patch
+          git apply --check ../patches/0004-residency-local-reserve.patch
+          git apply ../patches/0004-residency-local-reserve.patch
       - name: Test standalone policy
         working-directory: games/oblivion-remastered
         run: |
@@ -28,13 +32,16 @@ jobs:
           /tmp/adaptive-pool-test
           g++ -std=c++20 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -Iupstream/src/OblivionPerfFix/src/memory tests/test_adaptive_upload.cpp -o /tmp/adaptive-upload-test
           /tmp/adaptive-upload-test
+          g++ -std=c++20 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -Iupstream/src/OblivionPerfFix/src/memory -Iupstream/src/OblivionPerfFix/src/streaming tests/test_texture_residency.cpp -o /tmp/texture-residency-test
+          /tmp/texture-residency-test
       - name: Test generators and analysis
         working-directory: games/oblivion-remastered
         run: |
-          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py
+          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py
           python3 generate_profiles.py
           python3 generate_adaptive_profiles.py
           python3 generate_upload_profiles.py
+          python3 generate_texture_profiles.py
   windows-build:
     needs: policy
     runs-on: windows-2022
@@ -59,6 +66,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Upload patch check failed' }
           git apply ../patches/0002-adaptive-upload-memory.patch
           if ($LASTEXITCODE -ne 0) { throw 'Upload patch application failed' }
+          git apply --check ../patches/0003-adaptive-vt-streaming.patch
+          if ($LASTEXITCODE -ne 0) { throw 'VT patch check failed' }
+          git apply ../patches/0003-adaptive-vt-streaming.patch
+          if ($LASTEXITCODE -ne 0) { throw 'VT patch application failed' }
+          git apply --check ../patches/0004-residency-local-reserve.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Residency patch check failed' }
+          git apply ../patches/0004-residency-local-reserve.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Residency patch application failed' }
       - name: Build patched DLL (no game executable)
         shell: pwsh
         working-directory: games/oblivion-remastered/upstream
@@ -73,17 +88,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Profile generation failed' }
           python generate_upload_profiles.py
           if ($LASTEXITCODE -ne 0) { throw 'Upload profile generation failed' }
+          python generate_texture_profiles.py
+          if ($LASTEXITCODE -ne 0) { throw 'Texture profile generation failed' }
           New-Item -ItemType Directory -Force generated/package | Out-Null
           Copy-Item upstream/src/OblivionPerfFix/build/OblivionPerfFix.dll generated/package/
           Copy-Item generated/adaptive/*.ini generated/package/
           Copy-Item generated/upload/*.ini generated/package/
+          Copy-Item generated/texture-residency/*.ini generated/package/
           Copy-Item upstream/LICENSE generated/package/LICENSE.txt
-          Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md generated/package/
+          Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md,docs/005-texture-residency.md generated/package/
           Get-ChildItem generated/package -File | Sort-Object Name | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           } | Set-Content generated/package/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-adaptive-upload-build
+          name: experimental-texture-residency-build
           path: games/oblivion-remastered/generated/package/
           if-no-files-found: error

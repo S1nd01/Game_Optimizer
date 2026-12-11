@@ -1,0 +1,121 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -535,7 +535,8 @@
+                                        // 0 / 1 = the engine's reader; 2..16; live once installed at start-up; identical data
+     int foliageDetailTrim = 0;         // FoliageDetailTrim (optional tweak, off): 1 = r.Nanite.ViewMeshLODBias.Min 0.5; 2 or higher
+                                        // act as 1, logged (level 2 dropped, S-114) (render/foliage_detail_trim.cpp; live)
+-    int vtStreamingUploads = 0;        // VtStreamingUploads (off by default): r.VT.MaxUploadsPerFrame.Streaming set to
++    bool adaptiveVtStreaming = false; // Game Optimizer: opt-in virtual texture upload pacing
++    int vtStreamingUploads = 0;        // VtStreamingUploads (off by default): r.VT.MaxUploadsPerFrame.Streaming set to
+                                        // this (streamed virtual texture pages uploaded per frame; the game's 4; 0 = the game's
+                                        // value; live)
+     bool hitchLedger = false;          // Diagnostic HitchLedger: slow game-thread frames' stage times to
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -283,7 +283,8 @@
+     c.hitchLedger = get(L"Fixes", L"HitchLedger", c.hitchLedger) != 0;
+     c.hitchLedgerMs = get(L"Fixes", L"HitchLedgerMs", c.hitchLedgerMs);
+     c.hitchLedgerTickSplit = get(L"Fixes", L"HitchLedgerTickSplit", c.hitchLedgerTickSplit) != 0;
+-    c.vtStreamingUploads = get(L"Fixes", L"VtStreamingUploads", c.vtStreamingUploads);
++    c.adaptiveVtStreaming = get(L"Fixes", L"AdaptiveVtStreaming", c.adaptiveVtStreaming ? 1 : 0) != 0;
++    c.vtStreamingUploads = get(L"Fixes", L"VtStreamingUploads", c.vtStreamingUploads);
+     c.foliageDetailTrim = get(L"Fixes", L"FoliageDetailTrim", c.foliageDetailTrim);
+     c.doorDiag = get(L"Fixes", L"DoorDiag", c.doorDiag) != 0;
+     c.doorDiagEarlyStream = get(L"Fixes", L"DoorDiagEarlyStream", c.doorDiagEarlyStream) != 0;
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -5,7 +5,8 @@
+ // If both are installed, only the first one to load applies the fixes.
+ #include "common.h"
+ #include "../memory/adaptive_pool_budget.h"
+-#include "../memory/adaptive_upload_budget.h"
++#include "../memory/adaptive_upload_budget.h"
++#include "../streaming/adaptive_vt_budget.h"
+ 
+ #include <atomic>
+ #include <cwchar>
+@@ -143,7 +144,9 @@
+     AdaptivePoolBudget adaptivePool;
+     bool adaptiveWasOn = false;
+     AdaptiveUploadBudget adaptiveUpload;
+-    int lastUploadCeiling = -1;
++    int lastUploadCeiling = -1;
++    AdaptiveVtBudget adaptiveVt;
++    int lastVtBudget = -1;
+     for (unsigned seconds = 1;; ++seconds) {
+         Sleep(1000);
+         const Config cfg = LoadConfig(g_iniPath.c_str());
+@@ -157,7 +160,7 @@
+         // upload hand-back only in loading frames). The loading state is read by the frame hook only while a reader key is on.
+         SetLoadingStateWanted(cfg.loadPeakKeepsBack != 0 || cfg.rtSceneGrowToPeak != 0 || cfg.loadPeakDrain != 0 ||
+                               cfg.uploadPagePreGrow != 0 || cfg.uploadPageScreenRelease != 0 || cfg.dfMappingReserve != 0 ||
+-                              cfg.loadStagingRam != 0);
++                              cfg.loadStagingRam != 0 || cfg.adaptiveVtStreaming);
+         SetLoadPeakDrain(cfg.loadPeakDrain != 0);  // LoadPeakDrain: live (the page part only does something once installed)
+         SetLoadPeakDrainPages(cfg.loadPeakDrainPages);
+         SetUploadPageScreenRelease(cfg.uploadPageScreenRelease != 0, cfg.uploadPageScreenReleaseMs);  // live once its stub is installed
+@@ -355,7 +358,19 @@
+         SetPipelinedBodyCreation(ParallelHelpersAllowed(cfg) && cfg.pipelinedBodyCreation);  // PipelinedBodyCreation: no-op unless found with ParallelStaticBodies installed
+         SetGpuSceneParallelUpload(cfg.gpuSceneParallelUpload);  // GpuSceneParallelUpload: a console variable, set once registered
+         SetSeparableSkinAbove4K(cfg.separableSkinAbove4K);    // SeparableSkinAbove4K: r.SSS.Burley.Quality 0 while wider than 4K (game bug fix)
+-        SetVtStreamingUploads(cfg.vtStreamingUploads);          // VtStreamingUploads: a console variable (0 = the game's)
++        int vtUploads = cfg.vtStreamingUploads;
++        if (cfg.adaptiveVtStreaming && vtUploads == 0) {
++            uint64_t usage = 0, budget = 0;
++            if (!LatestGameVram(&usage, &budget)) budget = 0;
++            vtUploads = adaptiveVt.Step(relief.upload || relief.shared, LoadingScreenNow(), usage, budget);
++            if (vtUploads != lastVtBudget)
++                Log("[adaptivevt] upload override %d (0 = game)", vtUploads);
++            lastVtBudget = vtUploads;
++        } else {
++            adaptiveVt.Reset();
++            lastVtBudget = -1;
++        }
++        SetVtStreamingUploads(vtUploads);          // existing checked CVar path, no new hook
+         SetFoliageDetailTrim(cfg.foliageDetailTrim);            // FoliageDetailTrim: one console variable (0 = the game's)
+         SetDirtyTreeQuickInsert(cfg.dirtyTreeQuickInsert);  // no-op unless installed at start-up
+         SetBulkIndexInsert(cfg.bulkIndexInsert, cfg.bulkIndexInsertMin, cfg.physicsInternalFlushParallel);  // BulkIndexInsert: no-op unless installed
+diff --git a/src/OblivionPerfFix/src/streaming/adaptive_vt_budget.h b/src/OblivionPerfFix/src/streaming/adaptive_vt_budget.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/streaming/adaptive_vt_budget.h
+@@ -0,0 +1,36 @@
++#pragma once
++#include <cstdint>
++
++namespace opf {
++// Opt-in virtual texture upload acceleration, never a texture memory cap.
++// Zero delegates to the game's current scalability setting.
++class AdaptiveVtBudget {
++public:
++    static constexpr std::uint64_t MiB = 1ull << 20;
++    static constexpr int EnterMiB = 1536;
++    static constexpr int ExitMiB = 1280;
++    static constexpr int RecoverySamples = 5;
++    static constexpr int BoostUploads = 8;
++
++    void Reset() noexcept { boosted_ = false; good_ = 0; }
++
++    int Step(bool relief, int loading, std::uint64_t usage,
++             std::uint64_t budget) noexcept {
++        if (relief || loading != 0 || !budget || usage >= budget) {
++            Reset();
++            return 0;
++        }
++        const auto freeMiB = (budget - usage) / MiB;
++        if (freeMiB < ExitMiB) Reset();
++        else if (!boosted_) {
++            if (freeMiB >= EnterMiB) {
++                if (++good_ >= RecoverySamples) boosted_ = true;
++            } else good_ = 0;
++        }
++        return boosted_ ? BoostUploads : 0;
++    }
++private:
++    bool boosted_ = false;
++    int good_ = 0;
++};
++} // namespace opf

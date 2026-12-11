@@ -1,0 +1,129 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -734,7 +734,8 @@
+     int allocatorTrimHeadroomMB = 2048; // not in the shipped ini: CommandAllocatorTrim trims the copy pool only within this much of the budget (0 = always)
+     bool gpuPoolSpareAhead = true;    // GpuPoolSpareAhead: memory/gpu_pool_spare.cpp, one spare D3D12 video-memory pool per growing
+                                        // allocator made ahead on our thread (needs GpuPoolKeepMB; start-up install, then live). 0 until the release
+-    int residencyFreshNew = 1;         // ResidencyFreshNew: memory/residency_fresh.cpp, a newly tracked D3D12 heap / resource counts as
++    int residencyLocalReserveMB = 0;  // Game Optimizer: extra local headroom for fresh residency, 0 = upstream
++    int residencyFreshNew = 1;         // ResidencyFreshNew: memory/residency_fresh.cpp, a newly tracked D3D12 heap / resource counts as
+                                        // just used in UE's residency manager (start-up install, then live). 0 until the release
+     int gpuPoolSpareQuietMs = 0;       // not in the shipped ini: GpuPoolSpareAhead makes a spare only once no video-memory pool was
+                                        // made or taken for this many ms (0 = at once; 0..2000; live; review S3, for the A/B)
+@@ -3032,7 +3033,8 @@
+ bool GpuPoolKeepTestInstalled();                // self-test only
+ // ---- residency_fresh.cpp (ResidencyFreshNew, s089fix): new video memory counts as just used in the residency manager ----
+ bool InstallResidencyFresh(bool beforeGameCode, int key);  // BeginTrackingObject replaced (start-up only; key 0 = not installed)
+-void SetResidencyFresh(int key);                 // monitor thread: live switch (0 = the game's own head insert)
++void SetResidencyFresh(int key);                 // monitor thread: live switch (0 = the game's own head insert)
++void SetResidencyLocalReserve(int mb);           // local admission reserve, startup and monitor thread
+ bool ResidencyFreshActive();
+ bool ResidencyFreshHeldRoom();                   // GpuPoolSpareAhead's wake (before its lock): may held spares be stamped now (room rule)
+ bool ResidencyFreshTouchPool(void* pool, bool held);  // GpuPoolSpareAhead: a spare's heap counts as used now (false: not stamped);
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -385,7 +385,8 @@
+     c.gpuPoolKeepIniMB = c.gpuPoolKeepMB;
+     if (c.gpuPoolKeepMB < 0) c.gpuPoolKeepMB = 0;
+     if (c.gpuPoolKeepMB > 4096) c.gpuPoolKeepMB = 4096;
+-    c.residencyFreshNew = get(L"Fixes", L"ResidencyFreshNew", c.residencyFreshNew) != 0 ? 1 : 0;
++    c.residencyLocalReserveMB = get(L"Fixes", L"ResidencyLocalReserveMB", c.residencyLocalReserveMB);
++    c.residencyFreshNew = get(L"Fixes", L"ResidencyFreshNew", c.residencyFreshNew) != 0 ? 1 : 0;
+     c.gpuPoolSpareAhead = get(L"Fixes", L"GpuPoolSpareAhead", c.gpuPoolSpareAhead ? 1 : 0) != 0;
+     c.gpuPoolSpareQuietMs = get(L"Fixes", L"GpuPoolSpareQuietMs", c.gpuPoolSpareQuietMs);
+     if (c.gpuPoolSpareQuietMs < 0) c.gpuPoolSpareQuietMs = 0;
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -432,7 +432,8 @@
+         if (g_busyWaitFound) SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
+         if (g_creatureAnimFound) SetCreatureAnimPreload(cfg.creatureAnimPreload);
+         if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity && !relief.shared);
+-        SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
++        SetResidencyLocalReserve(cfg.residencyLocalReserveMB);
++        SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
+         if (g_poolKeepHooked) {  // GpuPoolKeepMB: live; MemoryRelief / VRAM tight = give back
+             if (cfg.adaptiveGpuPool != adaptiveWasOn) {
+                 adaptivePool.Reset();
+@@ -961,7 +962,8 @@
+         if (g_poolKeepHooked) SetGpuPoolKeep(cfg.adaptiveGpuPool ? 0 : cfg.gpuPoolKeepMB);
+     } else Log("[poolkeep] GpuPoolKeepMB=0 in OblivionPerfFix.ini (takes a restart to switch on)");
+     // ResidencyFreshNew (s089fix): BeginTrackingObject replaced before the D3D12 device exists (start-up only, then live).
+-    OPF_INSTALL("ResidencyFreshNew", InstallResidencyFresh(beforeGameCode, cfg.residencyFreshNew));
++    SetResidencyLocalReserve(cfg.residencyLocalReserveMB);
++    OPF_INSTALL("ResidencyFreshNew", InstallResidencyFresh(beforeGameCode, cfg.residencyFreshNew));
+     // GpuPoolSpareAhead: CreateNewPool's vtable slot, only if on at start-up and GpuPoolKeepMB is installed (its budget); then live.
+     if (cfg.gpuPoolSpareAhead && g_poolKeepHooked) {
+         g_poolSpareHooked = OPF_INSTALL("GpuPoolSpareAhead", InstallGpuPoolSpare(beforeGameCode));
+diff --git a/src/OblivionPerfFix/src/memory/residency_fresh.cpp b/src/OblivionPerfFix/src/memory/residency_fresh.cpp
+--- a/src/OblivionPerfFix/src/memory/residency_fresh.cpp
++++ b/src/OblivionPerfFix/src/memory/residency_fresh.cpp
+@@ -40,7 +40,8 @@
+ // or a different target: one log line, nothing installed.
+ //
+ // [Fixes] ResidencyFreshNew = 0: not installed (start-up); 1: installed, then live (0 = the game's own insert at the head).
+-#include "common.h"
++#include "common.h"
++#include "residency_local_room.h"
+ 
+ #include <windows.h>
+ #include <dxgi1_4.h>
+@@ -87,7 +88,8 @@
+ std::atomic<uint64_t> g_fresh{0}, g_stock{0}, g_near{0}, g_touched{0}, g_touchEvicted{0}, g_touchNear{0}, g_touchBusy{0};
+ 
+ // ---- the room rule (review F1) ----
+-constexpr uint64_t kTotalRoom = 256ull << 20;  // room the over-budget loop must still have beyond the object
++constexpr uint64_t kTotalRoom = 256ull << 20;  // room the over-budget loop must still have beyond the object
++std::atomic<int> g_localReserveMB{0};
+ constexpr ULONGLONG kSampleMs = 100;           // DXGI sample age at most
+ struct Vram {
+     uint64_t lu = 0, lb = 0, nu = 0, nb = 0;  // local used / budget, non-local used / budget (bytes)
+@@ -102,7 +104,8 @@
+ // under the local budget, and local + non-local room exceeds it by kTotalRoom (MakeResident's AvailableSpace test).
+ bool RoomFor(const Vram& v, uint64_t size)
+ {
+-    if (!v.lb || v.lu + size >= v.lb) return false;
++    const auto reserve = static_cast<uint64_t>(g_localReserveMB.load(std::memory_order_relaxed)) << 20;
++    if (!ResidencyLocalRoom(v.lu, v.lb, size, reserve)) return false;
+     return v.lu + v.nu + size + kTotalRoom <= v.lb + v.nb;
+ }
+ // Called outside the residency manager's lock: a DXGI query at most every 100 ms (the library queries the same per submission).
+@@ -325,7 +328,14 @@
+     return true;
+ }
+ 
+-void SetResidencyFresh(int key)
++void SetResidencyLocalReserve(int mb)
++{
++    const int value = ResidencyReserveClamp(mb);
++    if (g_localReserveMB.exchange(value, std::memory_order_relaxed) != value)
++        Log("[resfresh] local admission reserve %d MiB (0 = upstream)", value);
++}
++
++void SetResidencyFresh(int key)
+ {
+     const bool on = key != 0;
+     const bool was = g_on.exchange(on && g_installed);
+diff --git a/src/OblivionPerfFix/src/memory/residency_local_room.h b/src/OblivionPerfFix/src/memory/residency_local_room.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/memory/residency_local_room.h
+@@ -0,0 +1,16 @@
++#pragma once
++#include <cstdint>
++
++namespace opf {
++// Require local headroom *after* admitting a fresh object.
++// Preserve the original strict local-budget inequality at reserve == 0.
++constexpr bool ResidencyLocalRoom(std::uint64_t usage, std::uint64_t budget,
++                                  std::uint64_t size, std::uint64_t reserve) noexcept {
++    if (!budget || usage >= budget) return false;
++    const auto room = budget - usage;
++    return size < room && room - size >= reserve;
++}
++constexpr int ResidencyReserveClamp(int mb) noexcept {
++    return mb < 0 ? 0 : mb > 1024 ? 1024 : mb;
++}
++} // namespace opf
