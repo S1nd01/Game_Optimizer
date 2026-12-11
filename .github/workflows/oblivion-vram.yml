@@ -1,7 +1,7 @@
-name: Oblivion Nanite and Lumen validation
+name: Oblivion shader scheduler validation
 on:
   push:
-    branches: ['feature/nanite-lumen']
+    branches: ['feature/shader-scheduler']
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
           git apply ../patches/0004-residency-local-reserve.patch
           git apply --check ../patches/0005-lumen-prior-ram-guard.patch
           git apply ../patches/0005-lumen-prior-ram-guard.patch
+          git apply --check ../patches/0006-adaptive-pso-menu-budget.patch
+          git apply ../patches/0006-adaptive-pso-menu-budget.patch
       - name: Test standalone policy
         working-directory: games/oblivion-remastered
         run: |
@@ -38,15 +40,18 @@ jobs:
           /tmp/texture-residency-test
           g++ -std=c++20 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -Iupstream/src/OblivionPerfFix/src/memory tests/test_lumen_ram.cpp -o /tmp/lumen-ram-test
           /tmp/lumen-ram-test
+          g++ -std=c++20 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -Iupstream/src/OblivionPerfFix/src/loading tests/test_adaptive_pso.cpp -o /tmp/adaptive-pso-test
+          /tmp/adaptive-pso-test
       - name: Test generators and analysis
         working-directory: games/oblivion-remastered
         run: |
-          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py test_nanite_lumen_profiles.py
+          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py test_nanite_lumen_profiles.py test_shader_profiles.py
           python3 generate_profiles.py
           python3 generate_adaptive_profiles.py
           python3 generate_upload_profiles.py
           python3 generate_texture_profiles.py
           python3 generate_nanite_lumen_profiles.py
+          python3 generate_shader_profiles.py
   windows-build:
     needs: policy
     runs-on: windows-2022
@@ -83,6 +88,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Lumen patch check failed' }
           git apply ../patches/0005-lumen-prior-ram-guard.patch
           if ($LASTEXITCODE -ne 0) { throw 'Lumen patch application failed' }
+          git apply --check ../patches/0006-adaptive-pso-menu-budget.patch
+          if ($LASTEXITCODE -ne 0) { throw 'PSO patch check failed' }
+          git apply ../patches/0006-adaptive-pso-menu-budget.patch
+          if ($LASTEXITCODE -ne 0) { throw 'PSO patch application failed' }
       - name: Build patched DLL (no game executable)
         shell: pwsh
         working-directory: games/oblivion-remastered/upstream
@@ -101,19 +110,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Texture profile generation failed' }
           python generate_nanite_lumen_profiles.py
           if ($LASTEXITCODE -ne 0) { throw 'Nanite/Lumen profile generation failed' }
+          python generate_shader_profiles.py
+          if ($LASTEXITCODE -ne 0) { throw 'Shader profile generation failed' }
           New-Item -ItemType Directory -Force generated/package | Out-Null
           Copy-Item upstream/src/OblivionPerfFix/build/OblivionPerfFix.dll generated/package/
           Copy-Item generated/adaptive/*.ini generated/package/
           Copy-Item generated/upload/*.ini generated/package/
           Copy-Item generated/texture-residency/*.ini generated/package/
           Copy-Item generated/nanite-lumen/*.ini generated/package/
+          Copy-Item generated/shader/*.ini generated/package/
           Copy-Item upstream/LICENSE generated/package/LICENSE.txt
-          Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md,docs/005-texture-residency.md,docs/006-nanite-lumen.md generated/package/
+          Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md,docs/005-texture-residency.md,docs/006-nanite-lumen.md,docs/007-shader-scheduler.md generated/package/
           Get-ChildItem generated/package -File | Sort-Object Name | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           } | Set-Content generated/package/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-nanite-lumen-build
+          name: experimental-shader-scheduler-build
           path: games/oblivion-remastered/generated/package/
           if-no-files-found: error

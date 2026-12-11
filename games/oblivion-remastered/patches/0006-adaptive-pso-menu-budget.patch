@@ -1,0 +1,146 @@
+diff --git a/src/OblivionPerfFix/src/core/common.h b/src/OblivionPerfFix/src/core/common.h
+--- a/src/OblivionPerfFix/src/core/common.h
++++ b/src/OblivionPerfFix/src/core/common.h
+@@ -513,7 +513,8 @@
+                                          // teardown (live; needs CellBufferPacedEvict)
+     bool psoPrecompileFast = true;       // PsoPrecompileFast: the start-up PSO precompile at UE's Fast pace outside play (identical: timing
+                                          // only; start-up install, then live)
+-    int psoPrecompileFastBudgetMs = 4;   // PsoPrecompileFastBudgetMs: render-thread ms per frame at the faster pace (16 = UE's Fast,
++    bool adaptivePsoMenuBudget = false; // Game Optimizer: opt-in memory-aware bound on menu PSO dispatch
++    int psoPrecompileFastBudgetMs = 4;   // PsoPrecompileFastBudgetMs: render-thread ms per frame at the faster pace (16 = UE's Fast,
+                                          // the pace before 1.1.10; live)
+     int psoPrecompileColdQueue = 1000;   // PsoPrecompileColdQueue: once this many pipelines wait (a cold driver cache), the game's own
+                                          // pace for the rest of the precompile (0 = no cold-cache guard at all: no queue,
+diff --git a/src/OblivionPerfFix/src/core/config.cpp b/src/OblivionPerfFix/src/core/config.cpp
+--- a/src/OblivionPerfFix/src/core/config.cpp
++++ b/src/OblivionPerfFix/src/core/config.cpp
+@@ -266,7 +266,8 @@
+     c.osPageCacheTrimSeconds = get(L"Fixes", L"OsPageCacheTrimSeconds", c.osPageCacheTrimSeconds);
+     c.psoPrecompileFast = get(L"Fixes", L"PsoPrecompileFast", c.psoPrecompileFast) != 0;
+     c.psoPrecompileFastInGameMenus = get(L"Fixes", L"PsoPrecompileFastInGameMenus", c.psoPrecompileFastInGameMenus) != 0;
+-    c.psoPrecompileFastBudgetMs = get(L"Fixes", L"PsoPrecompileFastBudgetMs", c.psoPrecompileFastBudgetMs);
++    c.adaptivePsoMenuBudget = get(L"Fixes", L"AdaptivePsoMenuBudget", c.adaptivePsoMenuBudget ? 1 : 0) != 0;
++    c.psoPrecompileFastBudgetMs = get(L"Fixes", L"PsoPrecompileFastBudgetMs", c.psoPrecompileFastBudgetMs);
+     c.psoPrecompileColdQueue = get(L"Fixes", L"PsoPrecompileColdQueue", c.psoPrecompileColdQueue);
+     c.animTeardownParallel = get(L"Fixes", L"AnimTeardownParallel", c.animTeardownParallel);
+     c.cellBufferPacedEvict = get(L"Fixes", L"CellBufferPacedEvict", c.cellBufferPacedEvict);
+diff --git a/src/OblivionPerfFix/src/core/main.cpp b/src/OblivionPerfFix/src/core/main.cpp
+--- a/src/OblivionPerfFix/src/core/main.cpp
++++ b/src/OblivionPerfFix/src/core/main.cpp
+@@ -6,7 +6,8 @@
+ #include "common.h"
+ #include "../memory/adaptive_pool_budget.h"
+ #include "../memory/adaptive_upload_budget.h"
+-#include "../streaming/adaptive_vt_budget.h"
++#include "../streaming/adaptive_vt_budget.h"
++#include "../loading/adaptive_pso_menu_budget.h"
+ 
+ #include <atomic>
+ #include <cwchar>
+@@ -146,7 +147,9 @@
+     AdaptiveUploadBudget adaptiveUpload;
+     int lastUploadCeiling = -1;
+     AdaptiveVtBudget adaptiveVt;
+-    int lastVtBudget = -1;
++    int lastVtBudget = -1;
++    AdaptivePsoMenuBudget adaptivePso;
++    int lastPsoMenuBudget = -1;
+     for (unsigned seconds = 1;; ++seconds) {
+         Sleep(1000);
+         const Config cfg = LoadConfig(g_iniPath.c_str());
+@@ -418,10 +421,25 @@
+         SetOsPageCache(relief.shared ? 0 : cfg.osPageCache, cfg.osPageCacheMB, cfg.osPageCacheTrimSeconds, relief.osCache);  // OsPageCache: no-op unless installed
+         // PsoPrecompileFast: no-op unless installed at start-up; faster only while TaskWaitDeadlockGuard is in mode 1 (rule R1,
+         // its mode was set above in this same pass)
+-        ApplyPsoPrecompileFast(cfg.psoPrecompileFast, TaskWaitGuardMode());
+-        SetPsoPrecompileFastInGameMenus(cfg.psoPrecompileFastInGameMenus);
+-        SetPsoPrecompileFastBudget(static_cast<float>(cfg.psoPrecompileFastBudgetMs < 1 ? 1 : cfg.psoPrecompileFastBudgetMs),
+-                                   cfg.psoPrecompileColdQueue < 0 ? 0 : cfg.psoPrecompileColdQueue);
++        int psoMenuMs = AdaptivePsoMenuBudget::Normalize(cfg.psoPrecompileFastBudgetMs);
++        if (cfg.adaptivePsoMenuBudget && cfg.psoPrecompileFast) {
++            uint64_t room = 0, available = 0;
++            if (!LatestCommitRoom(&room, &available)) available = 0;
++            psoMenuMs = adaptivePso.Step(psoMenuMs, relief.osCache || relief.lumen,
++                                         LatestPhysicalRamFree(), available);
++            if (psoMenuMs != lastPsoMenuBudget)
++                Log("[adaptivepso] menu fast-dispatch budget %d ms (configured %d ms)", psoMenuMs, cfg.psoPrecompileFastBudgetMs);
++            lastPsoMenuBudget = psoMenuMs;
++        } else {
++            adaptivePso.Reset();
++            if (lastPsoMenuBudget >= 0)
++                Log("[adaptivepso] original configured budget restored");
++            lastPsoMenuBudget = -1;
++        }
++        ApplyPsoPrecompileFast(cfg.psoPrecompileFast, TaskWaitGuardMode());
++        SetPsoPrecompileFastInGameMenus(cfg.psoPrecompileFastInGameMenus);
++        SetPsoPrecompileFastBudget(static_cast<float>(psoMenuMs),
++                                   cfg.psoPrecompileColdQueue < 0 ? 0 : cfg.psoPrecompileColdQueue);
+         PsoPrecompileWatchDriver();  // the cold-cache guard's driver-thread reading (no-op unless installed and precompiling)
+         SetAnimTeardownParallel(ParallelHelpersAllowed(cfg) ? cfg.animTeardownParallel : 0);    // AnimTeardownParallel: no-op unless installed at start-up
+         SetCellBufferPacedEvict(cfg.cellBufferPacedEvict);    // CellBufferPacedEvict: no-op unless installed at start-up
+@@ -923,9 +941,12 @@
+             "installed (%s) and the faster pace without it can run into the game's task-wait freeze (issue 51)",
+             !beforeGameCode ? "loaded late, after the game's threads started" : !cfg.taskWaitDeadlockGuard ? "TaskWaitDeadlockGuard=0"
+                                                                              : "unavailable, see the [taskwait] line");
+-    else if (cfg.psoPrecompileFast) {
+-        SetPsoPrecompileFastBudget(static_cast<float>(cfg.psoPrecompileFastBudgetMs < 1 ? 1 : cfg.psoPrecompileFastBudgetMs),
+-                                   cfg.psoPrecompileColdQueue < 0 ? 0 : cfg.psoPrecompileColdQueue);
++    else if (cfg.psoPrecompileFast) {
++        const int psoMenuMs = cfg.adaptivePsoMenuBudget
++            ? AdaptivePsoMenuBudget::Initial(cfg.psoPrecompileFastBudgetMs)
++            : AdaptivePsoMenuBudget::Normalize(cfg.psoPrecompileFastBudgetMs);
++        SetPsoPrecompileFastBudget(static_cast<float>(psoMenuMs),
++                                   cfg.psoPrecompileColdQueue < 0 ? 0 : cfg.psoPrecompileColdQueue);
+         if (OPF_INSTALL("PsoPrecompileFast", InstallPsoPrecompileFast(beforeGameCode))) ApplyPsoPrecompileFast(true, TaskWaitGuardMode());
+     } else Log("[pso] off in OblivionPerfFix.ini (takes a restart to switch on)");
+     // ScreenshotParallel: installed only if enabled at startup; afterwards the ini switches it live.
+diff --git a/src/OblivionPerfFix/src/loading/adaptive_pso_menu_budget.h b/src/OblivionPerfFix/src/loading/adaptive_pso_menu_budget.h
+new file mode 100644
+--- /dev/null
++++ b/src/OblivionPerfFix/src/loading/adaptive_pso_menu_budget.h
+@@ -0,0 +1,45 @@
++#pragma once
++#include <cstdint>
++
++namespace opf {
++// Only bounds the mod's existing menu/startup PSO fast-dispatch budget.
++// Does not resize threads, change the cold-cache guard or cap loading screens.
++class AdaptivePsoMenuBudget {
++public:
++    static constexpr std::uint64_t MiB = 1ull << 20;
++    static constexpr int LowBudgetMs = 2;
++    static constexpr std::uint64_t EnterMiB = 1536;
++    static constexpr std::uint64_t ExitMiB = 2560;
++    static constexpr int RecoverySamples = 5;
++
++    static constexpr int Normalize(int configured) noexcept {
++        return configured < 1 ? 1 : configured;
++    }
++    static constexpr int Initial(int configured) noexcept {
++        const int base = Normalize(configured);
++        return base < LowBudgetMs ? base : LowBudgetMs;
++    }
++    void Reset() noexcept { constrained_ = true; good_ = 0; }
++
++    int Step(int configured, bool relief, std::uint64_t ramFree,
++             std::uint64_t commitFree) noexcept {
++        const auto freeMiB = (ramFree < commitFree ? ramFree : commitFree) / MiB;
++        if (relief || freeMiB < EnterMiB) {
++            Reset();
++        } else if (constrained_) {
++            if (freeMiB >= ExitMiB) {
++                if (++good_ >= RecoverySamples) {
++                    constrained_ = false;
++                    good_ = 0;
++                }
++            } else {
++                good_ = 0;
++            }
++        }
++        return constrained_ ? Initial(configured) : Normalize(configured);
++    }
++private:
++    bool constrained_ = true;
++    int good_ = 0;
++};
++} // namespace opf
