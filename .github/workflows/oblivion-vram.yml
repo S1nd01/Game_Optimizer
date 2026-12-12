@@ -1,7 +1,7 @@
-name: Oblivion frame budget validation
+name: Oblivion rendering efficiency validation
 on:
   push:
-    branches: ['feature/frame-budget']
+    branches: ['feature/rendering-efficiency']
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,7 +49,7 @@ jobs:
       - name: Test generators and analysis
         working-directory: games/oblivion-remastered
         run: |
-          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py test_nanite_lumen_profiles.py test_shader_profiles.py test_frame_budget_profiles.py
+          python3 -m unittest -v test_profiles.py test_adaptive_profiles.py test_frametimes.py test_upload_profiles.py test_texture_profiles.py test_nanite_lumen_profiles.py test_shader_profiles.py test_frame_budget_profiles.py test_rendering_experiments.py
           python3 generate_profiles.py
           python3 generate_adaptive_profiles.py
           python3 generate_upload_profiles.py
@@ -131,13 +131,14 @@ jobs:
           Copy-Item generated/nanite-lumen/*.ini generated/package/
           Copy-Item generated/shader/*.ini generated/package/
           Copy-Item generated/frame-budget/*.ini generated/package/
+          Copy-Item rendering_experiments.py,rendering-baseline.example.json,analyze_frametimes.py generated/package/
           Copy-Item upstream/LICENSE generated/package/LICENSE.txt
-          Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md,docs/005-texture-residency.md,docs/006-nanite-lumen.md,docs/007-shader-scheduler.md,docs/008-frame-budget.md generated/package/
+          Copy-Item docs/002-adaptive-vram-pool.md,docs/003-vram-validation.md,docs/004-adaptive-upload-memory.md,docs/005-texture-residency.md,docs/006-nanite-lumen.md,docs/007-shader-scheduler.md,docs/008-frame-budget.md,docs/009-rendering-efficiency.md generated/package/
           Get-ChildItem generated/package -File | Sort-Object Name | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           } | Set-Content generated/package/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-frame-budget-build
+          name: experimental-rendering-efficiency-build
           path: games/oblivion-remastered/generated/package/
           if-no-files-found: error
