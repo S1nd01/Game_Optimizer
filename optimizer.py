@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from discovery import discover
 
 ROOT = Path(__file__).resolve().parent
 GAMES = {
@@ -98,6 +99,10 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     subs.add_parser("games")
     subs.add_parser("hardware")
+    p = subs.add_parser("discover")
+    p.add_argument("--steam-root", action="append")
+    p.add_argument("--epic-dir")
+    p.add_argument("--manual", action="append")
     p = subs.add_parser("plan")
     p.add_argument("game")
     p.add_argument("--target", type=int, choices=[30, 60], default=60)
@@ -111,6 +116,8 @@ def main():
     try:
         if args.command == "games":
             result = GAMES
+        elif args.command == "discover":
+            result = discover(args.steam_root, args.epic_dir, args.manual)
         elif args.command == "hardware":
             result = hardware()
         elif args.command == "plan":

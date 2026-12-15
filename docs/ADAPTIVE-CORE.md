@@ -28,3 +28,7 @@ The generator creates experimental INI variants using the pinned Oblivion module
 - History: per game/build/device baseline, metrics and changes; invalidate results after relevant updates.
 
 Unknown games are read-only until a verified adapter exists. Binary patching, DLL injection and anti-cheat bypass are out of the automatic core. The existing Oblivion research remains isolated. No performance gain has been measured by this implementation.
+
+## Discovery (experimental)
+`python optimizer.py discover` enumerates Steam libraries and Epic manifests.
+Override locations with `--steam-root D:\Steam --epic-dir D:\Manifests` or add an existing executable with `--manual D:\Games\Game.exe`. No games are launched. Steam app 2623190 is mapped to the existing Oblivion adapter; all other identities remain read-only until verified. Xbox/GOG/Ubisoft and automatic engine detection are not implemented. Results can include launcher tools or non-game applications. Run `python -m unittest discover -v` for the unit suite.
